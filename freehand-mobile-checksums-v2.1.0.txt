@@ -1,3 +1,0 @@
-59405087063210643500428dbbba4e1ff493e85d6d78d28aa2a847bc563943ff  freehand-mobile-source-v2.1.0.zip
-04445784a1d1a492df16b5952dee51c512f189d681384ca2c09c8028cc16c68b  freehand-mobile-github-upload-kit-v2.1.0.zip
-d71ee650ed55a7e7eb3c1e699e574e246a0a9fad00a87c4fb2feb35c4532ced8  android-build-v2.1.0.yml
