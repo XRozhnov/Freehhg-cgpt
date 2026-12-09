@@ -1,0 +1,207 @@
+name: Freehand Android Builder
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '**.zip'
+      - '.github/workflows/android-build.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: freehand-android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build Local and Remote APKs
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle 9.6.0
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '9.6.0'
+          cache-provider: basic
+
+      - name: Install Android SDK platform and build tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(find "$SDK_ROOT" -type f -name sdkmanager -print -quit 2>/dev/null || true)"
+          if [[ -z "$SDKMANAGER" ]]; then
+            echo "Could not find sdkmanager under $SDK_ROOT" >&2
+            exit 1
+          fi
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install \
+            "platforms;android-36" \
+            "build-tools;36.0.0" \
+            "platform-tools"
+          {
+            echo "ANDROID_HOME=$SDK_ROOT"
+            echo "ANDROID_SDK_ROOT=$SDK_ROOT"
+          } >> "$GITHUB_ENV"
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          {
+            java -version 2>&1
+            gradle --version
+            echo "Android SDK root: $SDK_ROOT"
+          } > "$GITHUB_WORKSPACE/dist/BUILD_ENVIRONMENT.txt"
+
+      - name: Find and unpack the Android source ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+          MATCHES=()
+          while IFS= read -r -d '' candidate; do
+            if unzip -Z1 "$candidate" | grep -Eq '(^|/)settings\.gradle$' \
+              && unzip -Z1 "$candidate" | grep -Eq '(^|/)app/build\.gradle$'; then
+              MATCHES+=("$candidate")
+            fi
+          done < <(find . -type f -iname '*.zip' -not -path './.git/*' -print0)
+
+          if [[ ${#MATCHES[@]} -ne 1 ]]; then
+            echo "Expected exactly one source ZIP containing settings.gradle and app/build.gradle; found ${#MATCHES[@]}." >&2
+            echo "Extract the upload kit first and keep only one matching source ZIP in the repository." >&2
+            exit 1
+          fi
+
+          DEST="$RUNNER_TEMP/freehand-source"
+          mkdir -p "$DEST"
+          unzip -q "${MATCHES[0]}" -d "$DEST"
+          SETTINGS_FILE="$(find "$DEST" -type f -name settings.gradle -print -quit)"
+          if [[ -z "$SETTINGS_FILE" ]]; then
+            echo "settings.gradle was not found after extraction." >&2
+            exit 1
+          fi
+          PROJECT_DIR="$(dirname "$SETTINGS_FILE")"
+          test -f "$PROJECT_DIR/app/build.gradle"
+          test -f "$PROJECT_DIR/app/src/main/java/dev/freehand/mobile/MainActivity.java"
+          if find "$PROJECT_DIR/app/src/main" -type f -name '*.kt' | grep -q .; then
+            echo "Unexpected Kotlin source detected; this project is intentionally Java-only." >&2
+            exit 1
+          fi
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Source archive: ${MATCHES[0]}"
+          echo "Project directory: $PROJECT_DIR"
+
+      - name: Validate Android resource XML
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - "$PROJECT_DIR" <<'PY'
+          import pathlib, sys, xml.etree.ElementTree as ET
+          root = pathlib.Path(sys.argv[1]) / 'app/src/main/res'
+          files = sorted(root.rglob('*.xml'))
+          for path in files:
+              ET.parse(path)
+          print(f"Validated {len(files)} Android XML resource/manifest files.")
+          PY
+
+      - name: Build all four APK variants
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cd "$PROJECT_DIR"
+          {
+            echo "Build started: $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+            echo "Project: $PROJECT_DIR"
+            gradle --no-daemon --stacktrace --warning-mode all \
+              :app:assembleLocalDebug \
+              :app:assembleLocalRelease \
+              :app:assembleRemoteDebug \
+              :app:assembleRemoteRelease
+          } 2>&1 | tee "$GITHUB_WORKSPACE/dist/gradle-build.log"
+
+      - name: Collect APKs and diagnostics
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          DIST="$GITHUB_WORKSPACE/dist"
+          mkdir -p "$DIST"
+          PROJECT="${PROJECT_DIR:-}"
+          APK_ROOT="$PROJECT/app/build/outputs/apk"
+          APK_COUNT=0
+
+          if [[ -n "$PROJECT" && -d "$APK_ROOT" ]]; then
+            for variant in local-debug local-release remote-debug remote-release; do
+              flavor="${variant%-*}"
+              build_type="${variant##*-}"
+              candidate="$(find "$APK_ROOT/$flavor/$build_type" -maxdepth 1 -type f -name '*.apk' -print -quit 2>/dev/null || true)"
+              if [[ -n "$candidate" ]]; then
+                cp "$candidate" "$DIST/freehand-$variant.apk"
+                APK_COUNT=$((APK_COUNT + 1))
+              fi
+            done
+          fi
+
+          if [[ -n "$PROJECT" && -d "$PROJECT/app/build/reports" ]]; then
+            mkdir -p "$DIST/build-reports"
+            cp -R "$PROJECT/app/build/reports/." "$DIST/build-reports/"
+          fi
+          if [[ -n "$PROJECT" && -d "$PROJECT/app/build/outputs/logs" ]]; then
+            mkdir -p "$DIST/build-output-logs"
+            cp -R "$PROJECT/app/build/outputs/logs/." "$DIST/build-output-logs/"
+          fi
+
+          STATUS="INCOMPLETE"
+          if [[ "$APK_COUNT" -eq 4 ]]; then STATUS="SUCCESS"; fi
+          {
+            echo "Freehand Mobile build"
+            echo "App version: 2.1.0 (versionCode 3)"
+            echo "Build status: $STATUS"
+            echo "APK count: $APK_COUNT / 4"
+            echo "Workflow run: $GITHUB_RUN_NUMBER"
+            echo "Commit: $GITHUB_SHA"
+            echo "Built: $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+            echo "Variants: localDebug, localRelease, remoteDebug, remoteRelease"
+            echo "Toolchain: JDK 21, AGP 9.5.3, Gradle 9.6.0, Android SDK 36"
+            echo "Release APKs use a generated debug key for sideload testing only."
+            echo "Java-only APK; no ABI-specific native libraries; minSdk 23."
+          } > "$DIST/BUILD_INFO.txt"
+
+          if compgen -G "$DIST/*.apk" > /dev/null; then
+            (cd "$DIST" && sha256sum ./*.apk > SHA256SUMS.txt)
+          fi
+
+          if [[ "$APK_COUNT" -eq 4 ]]; then
+            (cd "$DIST" && zip -q -r "$GITHUB_WORKSPACE/Freehand-Android-APKs-v2.1.0.zip" \
+              freehand-local-debug.apk freehand-local-release.apk \
+              freehand-remote-debug.apk freehand-remote-release.apk \
+              BUILD_INFO.txt SHA256SUMS.txt)
+            cp "$GITHUB_WORKSPACE/Freehand-Android-APKs-v2.1.0.zip" "$DIST/"
+          else
+            (cd "$DIST" && zip -q -r "$GITHUB_WORKSPACE/Freehand-Build-Diagnostics-v2.1.0.zip" .)
+            cp "$GITHUB_WORKSPACE/Freehand-Build-Diagnostics-v2.1.0.zip" "$DIST/" || true
+          fi
+
+          echo "### Freehand Mobile 2.1.0" >> "$GITHUB_STEP_SUMMARY"
+          echo "Build status: **$STATUS** — $APK_COUNT of 4 APKs collected." >> "$GITHUB_STEP_SUMMARY"
+          echo "Download the build artifact for APKs, logs, environment info and checksums." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload APKs, bundle, and build diagnostics
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: freehand-android-build-${{ github.run_number }}
+          path: |
+            dist/
+            Freehand-Android-APKs-v2.1.0.zip
+            Freehand-Build-Diagnostics-v2.1.0.zip
+          if-no-files-found: warn
+          retention-days: 30
